@@ -12,6 +12,7 @@ func Curried_SetEffectiveField(mag *magnetization) func(dst *data.Slice) {
 	return f
 }
 
+// TODO-olafur: Rework the global FixEndImages variable use
 // Sets dst to the current effective field, in Tesla.
 // This is the sum of all effective field terms,
 // like demag, exchange, ...

@@ -41,9 +41,9 @@ func ProjectOnto(dst, a, b *data.Slice) {
 // Note that this is the dot product on the configuration space of a and b
 // Assumes b is normalized
 // dst[ith cell] = a[ith cell] - (sum(dot(a[ith cell],b[ith cell])))*b[ith cell]
-func Global_Orthogonalize(dst, a, b *data.Slice) {
+func FlattenOrthogonalize(dst, a, b *data.Slice) {
 	util.Argument(dst.Len() == a.Len() && dst.Len() == b.Len())
 
 	adotb := Dot(a, b)
-	Madd2(dst, a, b, 1, -adotb) // TODO: Is this performant or should I write a seperate kernel? Also, doesn't fit in with other /cuda functions.
+	Madd2(dst, a, b, 1, -adotb) // TODO-olafur: Is this performant or should I write a seperate kernel? Also, doesn't fit in with other /cuda functions.
 }

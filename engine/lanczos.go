@@ -11,19 +11,21 @@ import (
 	"github.com/mumax/3/cuda"
 	"github.com/mumax/3/data"
 	"github.com/mumax/3/util"
+	"gonum.org/v1/gonum/lapack"
 	"gonum.org/v1/gonum/lapack/gonum"
 )
 
 // TODO-olafur: Decide which methods and fields are private and public
 // Struct representing a run of the Lanczos method to decompose the Hessian into
-// matrices T, V s.t. T = V*@Hess(m)@V.
+// matrices T, V such that T = V*@Hess(m)@V.
 // V is an orthogonal 2*N_cells x N_modes matrix
 // T is a tridiagonal matrix
 // Note that V and T are in a tangent space basis, using basis vectors in mag_slice.tangent_basis
 // See https://en.wikipedia.org/wiki/Lanczos_algorithm
 type Lanczos_run struct {
-	N_modes_max              int // Maximum number of modes to expand to
-	reorthogonalization_freq int
+	N_modes_max              int           // Maximum number of modes to expand to
+	N_iterations_max         int           // Maximum number of iterations
+	reorthogonalization_freq int           // Frequency of full reorthoginalization
 	tol                      float64       // Tolerance where algorithm is terminated
 	initial_lanczos_vecs     []*data.Slice // Optional slice of data.slice pointers for initial guesses for Lanczos vectors, in Euclidean space
 
@@ -37,8 +39,104 @@ type Lanczos_run struct {
 	Betas        []float64     // Off-diagonal of tridiagonal matrix
 	Eigvals      []float64     // Eigenvalues of tridiagonal matrix (and Hessian)
 
-	n_iter int         // Current iteration
-	omega  *data.Slice // Variable used during iteration
+	n_iter  int         // Current iteration
+	n_cycle int         // Current cycle
+	n_mode  int         // Current number of modes
+	omega   *data.Slice // Variable used during iteration
+}
+
+func New_Lanczos_Run(magnetization *magnetization, N_modes_max int, reorthogonalization_freq int, tol float64, initial_lanczos_vecs ...*data.Slice) *Lanczos_run {
+	if len(initial_lanczos_vecs) != 0 && len(initial_lanczos_vecs) != 1 {
+		panic("Only 0 or 1 initial Lanczos vectors currently supported.")
+	}
+
+	o_lanczos_run := new(Lanczos_run)
+
+	o_lanczos_run.N_modes_max = N_modes_max
+	// Cannot have more modes than degrees of freedom
+	o_lanczos_run.N_modes_max = int(math.Min(
+		float64(N_modes_max),
+		2.0*float64(prod(magnetization.buffer_.Size())),
+	))
+	o_lanczos_run.tol = tol
+	o_lanczos_run.reorthogonalization_freq = reorthogonalization_freq
+	o_lanczos_run.initial_lanczos_vecs = initial_lanczos_vecs
+
+	o_lanczos_run.Lanczos_vecs = make([]*data.Slice, o_lanczos_run.N_modes_max)
+	o_lanczos_run.omega = cuda.NewSlice(2, magnetization.Buffer().Size())
+	o_lanczos_run.Alphas = make([]float64, o_lanczos_run.N_modes_max)
+	o_lanczos_run.Betas = make([]float64, o_lanczos_run.N_modes_max-1)
+	o_lanczos_run.Eigvals = make([]float64, o_lanczos_run.N_modes_max)
+	o_lanczos_run.magnetization_ptr = magnetization
+	o_lanczos_run.n_iter = 0
+	o_lanczos_run.n_cycle = 0
+
+	o_lanczos_run.file_map = make(map[string]*os.File, 0)
+	o_lanczos_run.writer_map = make(map[string]*bufio.Writer, 0)
+
+	return o_lanczos_run
+}
+
+func (lanczos_run *Lanczos_run) Run() {
+	if lanczos_run.OutputDir == "" {
+		t_time := time.Now()
+		lanczos_run.OutputDir = fmt.Sprintf("Lanczos%02v%02v%02v.out/", t_time.Hour(), t_time.Minute(), t_time.Second())
+	}
+	lanczos_run.OutputDir = OD() + lanczos_run.OutputDir
+	err := os.Mkdir(lanczos_run.OutputDir, 0755)
+	util.FatalErr(err)
+
+	fname_slice := []string{"EigVal.csv"}
+	for _, it_fname := range fname_slice {
+		t_file, err := os.Create(lanczos_run.OutputDir + it_fname)
+		util.FatalErr(err)
+		lanczos_run.file_map[it_fname] = t_file
+		t_writer := bufio.NewWriter(t_file)
+		lanczos_run.writer_map[it_fname] = t_writer
+	}
+	EigVal_header := GenerateCSVHeader([]string{"eval"}, lanczos_run.N_modes_max, true)
+	lanczos_run.writer_map["EigVal.csv"].WriteString(EigVal_header)
+	t_eigs := make([]float64, lanczos_run.N_modes_max)
+
+	t_alphas := make([]float64, len(lanczos_run.Alphas))
+	t_betas := make([]float64, len(lanczos_run.Betas))
+
+	var t_csv_line string
+
+	for lanczos_run.n_iter < lanczos_run.N_iterations_max {
+		lanczos_run.iterate()
+		if lanczos_run.n_iter == 0 {
+			t_eigs[0] = lanczos_run.Alphas[0]
+		} else {
+			_ = copy(t_alphas, lanczos_run.Alphas)
+			_ = copy(t_betas, lanczos_run.Betas)
+			t_eigs = TridiagEigval(
+				t_alphas[0:lanczos_run.n_iter],
+				t_betas[0:lanczos_run.n_iter-1],
+			)
+		}
+		joulePerTesla := cellVolume() * Msat.Average()
+		for ind := 0; ind < len(t_eigs); ind++ {
+			t_eigs[ind] = joulePerTesla * t_eigs[ind]
+		}
+		t_csv_line = fmt.Sprintf("%v,", lanczos_run.n_iter) + go_slice_to_csv_line(t_eigs)
+		t_csv_line = strings.ReplaceAll(t_csv_line, " ", ",")
+		t_csv_line = strings.ReplaceAll(t_csv_line, "[", "")
+		t_csv_line = strings.ReplaceAll(t_csv_line, "]", "")
+		lanczos_run.writer_map["EigVal.csv"].WriteString(t_csv_line)
+		lanczos_run.Eigvals = t_eigs
+		// Reset at the max number of modes
+		if lanczos_run.n_iter%lanczos_run.N_modes_max == 0 {
+
+		}
+	}
+	SnapshotAs(&M, lanczos_run.OutputDir+"mag.png")
+	SaveAs(&M, lanczos_run.OutputDir+"mag")
+
+	for it_fname, _ := range lanczos_run.writer_map {
+		lanczos_run.writer_map[it_fname].Flush()
+		lanczos_run.file_map[it_fname].Close()
+	}
 }
 
 func (lanczos_run *Lanczos_run) iterate() {
@@ -57,7 +155,7 @@ func (lanczos_run *Lanczos_run) iterate() {
 	)
 	// Priming step
 	if lanczos_run.n_iter == 0 {
-		if len(lanczos_run.initial_lanczos_vecs) != 0 {
+		if len(lanczos_run.initial_lanczos_vecs) == 1 {
 			lanczos_run.magnetization_ptr.
 				tangent_space_basis.Project_into(lanczos_run.Lanczos_vecs[0], lanczos_run.initial_lanczos_vecs[0])
 		} else {
@@ -76,16 +174,8 @@ func (lanczos_run *Lanczos_run) iterate() {
 	} else {
 		if lanczos_run.reorthogonalization_freq != 0 && lanczos_run.n_iter%lanczos_run.reorthogonalization_freq == 0 {
 			for ind_mode := 0; ind_mode < lanczos_run.n_iter; ind_mode++ {
-				cuda.Global_Orthogonalize(lanczos_run.omega, lanczos_run.omega, lanczos_run.Lanczos_vecs[ind_mode])
+				cuda.FlattenOrthogonalize(lanczos_run.omega, lanczos_run.omega, lanczos_run.Lanczos_vecs[ind_mode])
 			}
-		}
-		if lanczos_run.n_iter%10 == 0 {
-			t_max := 0.0
-			for ind_mode := 0; ind_mode < lanczos_run.n_iter; ind_mode++ {
-				t_dot := float64(cuda.Dot(lanczos_run.omega, lanczos_run.Lanczos_vecs[ind_mode]))
-				t_max = math.Max(t_max, t_dot)
-			}
-			LogOut(lanczos_run.n_iter, " maxdot: ", t_max)
 		}
 		beta = float32(math.Sqrt(float64(cuda.Dot(lanczos_run.omega, lanczos_run.omega)))) // Thanks Go
 		if beta != 0.0 {
@@ -98,7 +188,7 @@ func (lanczos_run *Lanczos_run) iterate() {
 			LogOut("Warning! Beta becomes zero at iteration ", lanczos_run.n_iter)
 			lanczos_run.Lanczos_vecs[lanczos_run.n_iter].Randomize(10)
 			for ind_mode := 0; ind_mode < lanczos_run.n_iter; ind_mode++ {
-				cuda.Global_Orthogonalize(
+				cuda.FlattenOrthogonalize(
 					lanczos_run.Lanczos_vecs[lanczos_run.n_iter],
 					lanczos_run.Lanczos_vecs[lanczos_run.n_iter],
 					lanczos_run.Lanczos_vecs[ind_mode],
@@ -134,101 +224,15 @@ func (lanczos_run *Lanczos_run) iterate() {
 
 }
 
-func (lanczos_run *Lanczos_run) Run() {
-	if lanczos_run.OutputDir == "" {
-		t_time := time.Now()
-		lanczos_run.OutputDir = fmt.Sprintf("Lanczos%02v%02v%02v.out/", t_time.Hour(), t_time.Minute(), t_time.Second())
-	}
-	lanczos_run.OutputDir = OD() + lanczos_run.OutputDir
-	err := os.Mkdir(lanczos_run.OutputDir, 0755)
-	util.FatalErr(err)
+// Function that performs a reset on the Lnaczos run,
+// discarding current Lanczos vectors and replacing them with current Ritz vectors
+func (lanczos_run *Lanczos_run) Reset() {
 
-	fname_slice := []string{"EigVal.csv"}
-	for _, it_fname := range fname_slice {
-		t_file, err := os.Create(lanczos_run.OutputDir + it_fname)
-		util.FatalErr(err)
-		lanczos_run.file_map[it_fname] = t_file
-		t_writer := bufio.NewWriter(t_file)
-		lanczos_run.writer_map[it_fname] = t_writer
-	}
-	EigVal_header := GenerateCSVHeader([]string{"eval"}, lanczos_run.N_modes_max, true)
-	lanczos_run.writer_map["EigVal.csv"].WriteString(EigVal_header)
-	t_eigs := make([]float64, lanczos_run.N_modes_max)
-
-	t_alphas := make([]float64, len(lanczos_run.Alphas))
-	t_betas := make([]float64, len(lanczos_run.Betas))
-
-	var t_csv_line string
-
-	for lanczos_run.n_iter < lanczos_run.N_modes_max {
-		lanczos_run.iterate()
-		if lanczos_run.n_iter == 0 {
-			t_eigs[0] = lanczos_run.Alphas[0]
-		} else {
-			_ = copy(t_alphas, lanczos_run.Alphas)
-			_ = copy(t_betas, lanczos_run.Betas)
-			t_eigs = TridiagEigval(
-				t_alphas[0:lanczos_run.n_iter],
-				t_betas[0:lanczos_run.n_iter-1],
-			)
-		}
-		tesla_joule := cellVolume() * Msat.Average()
-		for ind := 0; ind < len(t_eigs); ind++ {
-			t_eigs[ind] = tesla_joule * t_eigs[ind]
-		}
-		t_csv_line = fmt.Sprintf("%v,", lanczos_run.n_iter) + go_slice_to_csv_line(t_eigs)
-		t_csv_line = strings.ReplaceAll(t_csv_line, " ", ",")
-		t_csv_line = strings.ReplaceAll(t_csv_line, "[", "")
-		t_csv_line = strings.ReplaceAll(t_csv_line, "]", "")
-		lanczos_run.writer_map["EigVal.csv"].WriteString(t_csv_line)
-		lanczos_run.Eigvals = t_eigs
-	}
-	SnapshotAs(&M, lanczos_run.OutputDir+"mag.png")
-	SaveAs(&M, lanczos_run.OutputDir+"mag")
-
-	for it_fname, _ := range lanczos_run.writer_map {
-		lanczos_run.writer_map[it_fname].Flush()
-		lanczos_run.file_map[it_fname].Close()
-	}
 }
 
 func (lanczos_run *Lanczos_run) SetOutputName(outputdir string) {
 	strings.CutSuffix(outputdir, "/")
 	lanczos_run.OutputDir = outputdir + "/"
-}
-
-func New_Lanczos_Run(mag_slice *magnetization, N_modes_max int, reorthogonalization_freq int, tol float64, initial_lanczos_vecs ...*data.Slice) *Lanczos_run {
-	if len(initial_lanczos_vecs) != 0 && len(initial_lanczos_vecs) != 1 {
-		panic("Only 0 or 1 initial Lanczos vectors currently supported.")
-	}
-
-	o_lanczos_run := new(Lanczos_run)
-
-	o_lanczos_run.N_modes_max = N_modes_max
-	// Cannot have more modes than degrees of freedom
-	o_lanczos_run.N_modes_max = int(math.Min(
-		float64(N_modes_max),
-		2.0*float64(prod(mag_slice.buffer_.Size())),
-	))
-	o_lanczos_run.tol = tol
-	o_lanczos_run.reorthogonalization_freq = reorthogonalization_freq
-	o_lanczos_run.initial_lanczos_vecs = initial_lanczos_vecs
-
-	o_lanczos_run.Lanczos_vecs = make([]*data.Slice, o_lanczos_run.N_modes_max)
-	o_lanczos_run.omega = cuda.NewSlice(2, mag_slice.Buffer().Size())
-	o_lanczos_run.Alphas = make([]float64, o_lanczos_run.N_modes_max)
-	o_lanczos_run.Betas = make([]float64, o_lanczos_run.N_modes_max-1)
-	o_lanczos_run.Eigvals = make([]float64, o_lanczos_run.N_modes_max)
-	o_lanczos_run.magnetization_ptr = mag_slice
-	o_lanczos_run.n_iter = 0
-
-	o_lanczos_run.file_map = make(map[string]*os.File, 0)
-	o_lanczos_run.writer_map = make(map[string]*bufio.Writer, 0)
-
-	return o_lanczos_run
-}
-
-func (lanczos_run Lanczos_run) SaveOutput(dir ...string) {
 }
 
 // TODO-olafur: Move somewhere else. Perhaps create new .go for numerical methods
@@ -263,6 +267,7 @@ func Hessian_findiff(
 	cuda.Madd2(Hv, Beff_nm1, Beff_np1, -(-coeff), -(coeff)) // Extra minus sign, since B_eff = -∇E
 	// tesla_joule := float32(cellVolume() * Msat.Average())
 	// cuda.Scale(Hv, Hv, tesla_joule) // convert to normal units
+	cuda.Mask(Hv, Universe_geometry.Gpu())
 
 	data.Copy(mag_slice, t_m)
 
@@ -271,9 +276,42 @@ func Hessian_findiff(
 	cuda.Recycle(t_m)
 }
 
+// TODO-olafur: Move somewhere else. Perhaps create new .go for numerical methods
 // TODO-olafur: Change this function to not require copying the alphas and betas beforehand
-func TridiagEigval(alphas, betas []float64) []float64 {
+// Note: This uses an internal function from gonum and is subject to deprecation
+func TridiagEigval(alphas []float64, betas []float64) []float64 {
 	impl := gonum.Implementation{}
 	impl.Dsterf(len(alphas), alphas, betas)
 	return alphas
+}
+
+// TODO-olafur: Move somewhere else. Perhaps create new .go for numerical methods
+// TODO-olafur: Change this function to not require copying the alphas and betas beforehand
+// Note: This uses an internal function from gonum and is subject to deprecation
+func TridiagEigPairs(alphas []float64, betas []float64) ([]float64, []float64) {
+	var (
+		n     int
+		ldz   int
+		z     []float64
+		lwork int
+		work  []float64
+	)
+	n = len(alphas)
+	ldz = n
+	z = make([]float64, ldz*ldz)
+	lwork = 2*n - 2
+	if lwork < 1 {
+		lwork = 1
+	}
+	work = make([]float64, lwork)
+	impl := gonum.Implementation{}
+	impl.Dsteqr(lapack.EVTridiag, n, alphas, betas, z, ldz, work)
+	return alphas, z
+}
+
+func (lanczos_run Lanczos_run) Free() {
+	lanczos_run.omega.Free()
+	for ind_slice := range lanczos_run.Lanczos_vecs {
+		lanczos_run.Lanczos_vecs[ind_slice].Free()
+	}
 }

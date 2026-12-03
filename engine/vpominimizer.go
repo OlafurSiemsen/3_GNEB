@@ -35,6 +35,7 @@ var (
 	AdvanceTime       bool      = false          // Whether to increment time globally - time is reset at the end
 	GNEB_kappa        []float32 = []float32{1.0} // Spring constants for the inter-image elastic forces
 	NPointsEnergyCHIP int       = 0
+	VPOOutputDir      string
 
 	LastMaxDm float64
 	MaxDm     = NewScalarValue("maxDm", "T", "Maximum magnetization displacement", GetMaxDm)
@@ -110,7 +111,8 @@ type VPOMinimizer struct {
 	file_map    map[string]*os.File
 	writer_map  map[string]*bufio.Writer
 	energy_chip *CHIP // Cubic hermite interpolation polynomial for the energy
-	OutputDir   string
+	OutputPath  string
+	status      string
 }
 
 // VPOMinimizer step
@@ -159,7 +161,7 @@ func (mini *VPOMinimizer) Step() {
 		mini.writer_map["EnergyPathCHIP.csv"].WriteString(csv_lines)
 	}
 	if mini.iter%1000 == 0 && mini.iter != 0 {
-		SnapshotAs(&M, OD()+mini.OutputDir+fmt.Sprintf("mag_iter%06d.png", mini.iter))
+		SnapshotAs(&M, OD()+mini.OutputPath+fmt.Sprintf("mag_iter%06d.png", mini.iter))
 	}
 
 	force_perp_max := cuda.MaxVecNorm(mini.f_n)
@@ -301,20 +303,29 @@ func VPOMinimize() {
 		lastDm:     FifoRingVPO(DmSamplesVPO),
 		lastF:      FifoRingVPO(FSamplesVPO),
 		iter:       0,
+		status:     "incomplete",
 		file_map:   make(map[string]*os.File, 0),
 		writer_map: make(map[string]*bufio.Writer, 0)}
 	mini.recip2mass = 1 / (2 * mini.mass)
 	fname_slice := []string{"EnergyPathCHIP.csv", "VPO_analytics.csv"}
 	t_time := time.Now()
-	mini.OutputDir = fmt.Sprintf("VPO%02v%02v%02v.out/", t_time.Hour(), t_time.Minute(), t_time.Second())
+	if VPOOutputDir == "" {
+		mini.OutputPath = fmt.Sprintf("VPO%02v%02v%02v.out/", t_time.Hour(), t_time.Minute(), t_time.Second())
+	} else {
+		mini.OutputPath = VPOOutputDir + "/"
+	}
+
+	if NPointsEnergyCHIP == 0 {
+		NPointsEnergyCHIP = 100 + M.GetNImages()
+	}
 
 	// TODO-olafur: Abstract and funcitonalize
 	// TODO-olafur: Do something about the case of n_images=1 for the energypathchip
 	// TODO-olafur: Reconsider the variables included in the analytics
-	err := os.Mkdir(OD()+mini.OutputDir, 0755)
+	err := os.Mkdir(OD()+mini.OutputPath, 0755)
 	for _, it_fname := range fname_slice {
 		util.FatalErr(err)
-		t_file, err := os.Create(OD() + mini.OutputDir + it_fname)
+		t_file, err := os.Create(OD() + mini.OutputPath + it_fname)
 		util.FatalErr(err)
 		mini.file_map[it_fname] = t_file
 		t_writer := bufio.NewWriter(t_file)
@@ -340,12 +351,16 @@ func VPOMinimize() {
 		return (((mini.lastDm.count < DmSamplesVPO) || (mini.lastDm.Max() > StopMaxDmVPO)) && mini.iter < MaxIterVPO)
 	}
 
-	SaveAs(&M, mini.OutputDir+"M_initial")
-	SnapshotAs(&M, OD()+mini.OutputDir+"M_initial.png")
+	SaveAs(&M, mini.OutputPath+"mag_initial")
+	SnapshotAs(&M, OD()+mini.OutputPath+"mag_initial.png")
 	RunWhile(cond)
 	if mini.iter == MaxIterVPO {
+		mini.status = "halted"
 		LogOut("Warning! Maximum iterations reached in VPO")
+	} else {
+		mini.status = "converged"
 	}
+	status_line := "# Status: " + mini.status
 	if M.GetNImages() != 1 {
 		CalculateTangents(&M)
 		ProjectTangents(&M)
@@ -363,9 +378,11 @@ func VPOMinimize() {
 		csv_lines = strings.ReplaceAll(csv_lines, "[", "")
 		csv_lines = strings.ReplaceAll(csv_lines, "]", "")
 		mini.writer_map["EnergyPathCHIP.csv"].WriteString(csv_lines)
+		mini.writer_map["EnergyPathCHIP.csv"].WriteString(status_line)
 	}
-	SaveAs(&M, mini.OutputDir+"M_final")
-	SnapshotAs(&M, mini.OutputDir+"M_final.png")
+	mini.writer_map["VPO_analytics.csv"].WriteString(status_line)
+	SaveAs(&M, mini.OutputPath+"mag_"+mini.status)
+	SnapshotAs(&M, mini.OutputPath+"mag_"+mini.status+".png")
 	pause = true
 	for it_fname, _ := range mini.writer_map {
 		mini.writer_map[it_fname].Flush()

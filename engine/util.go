@@ -485,7 +485,7 @@ func GenerateCSVHeader(var_names []string, var_num int, csv_system_info bool) st
 
 	if len(var_names) != 0 {
 		for _, vname := range var_names {
-			if var_num != 0 {
+			if var_num != 1 {
 				for n := range var_num {
 					o_string = o_string + fmt.Sprintf(csv_header_format, vname, n)
 				}
@@ -494,7 +494,7 @@ func GenerateCSVHeader(var_names []string, var_num int, csv_system_info bool) st
 			}
 		}
 	}
-	o_string = strings.TrimRight(o_string, ",") + "\n"
+	o_string = strings.TrimRight(o_string, ", ") + "\n"
 	return o_string
 }
 

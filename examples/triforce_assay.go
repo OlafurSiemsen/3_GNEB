@@ -8,26 +8,16 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"runtime"
-	"runtime/pprof"
 
 	. "github.com/mumax/3/engine"
 )
 
+// This file serves as a companion to the triforce_GNEB.go file which demonstrates
+// one way of working with GNEB in MuMax3. The following code simply repeatedly
+// initializes the structure to a random magnetization and converges to a minimum.
+// A subset of these minima can then be moved a the triforce_minima directory and then used in
+// triforce_GNEB.go
 func main() {
-	// Create a file to store the CPU profile
-	cpuFile, err := os.Create("cpu.pprof")
-	if err != nil {
-		panic(err)
-	}
-	defer cpuFile.Close()
-
-	// Start CPU profiling
-	runtime.SetBlockProfileRate(1)
-	if err := pprof.StartCPUProfile(cpuFile); err != nil {
-		panic(err)
-	}
-	defer pprof.StopCPUProfile()
 
 	// Physics
 	Msat.Set(2 * 700e3) // Saturation magnetization, A/m
@@ -47,9 +37,6 @@ func main() {
 	SetOutputFormat(OVF2_TEXT)
 	SnapshotFormat = "png"
 	defer InitAndClose()()
-
-	// sample_dim := [3]float64{604.0e-9, 512.0e-9, 5.0e-9} // m
-	// resolution := [3]float64{4e-9, 4e-9, 5.0e-9}         // m per cell
 
 	NPointsEnergyCHIP = 100
 
@@ -90,8 +77,8 @@ func main() {
 	a2 := [2]float64{hex_lattice_length * math.Cos(math.Pi/3), hex_lattice_length * math.Sin(math.Pi/3)}
 
 	sample_origin = [2]float64{
-		sample_origin[0] + hex_lattice_offset[0], //math.Mod(hex_lattice_offset[0], a1[0]),
-		sample_origin[1] + hex_lattice_offset[1], //math.Mod(hex_lattice_offset[1], a2[1]),
+		sample_origin[0] + hex_lattice_offset[0],
+		sample_origin[1] + hex_lattice_offset[1],
 	}
 
 	basis_motifs_loc := [][2]int{
@@ -104,6 +91,7 @@ func main() {
 		{0, 1},
 	}
 
+	// Generate geometry
 	var motif Shape
 	var hex_triangles_geometry Shape
 	var experiment_name string
@@ -115,7 +103,7 @@ func main() {
 		-0.5*hex_lattice_length, -(1.0/3.0)*t_triangle_height,
 		0.5*hex_lattice_length, -(1.0/3.0)*t_triangle_height,
 		0, (2.0/3.0)*t_triangle_height,
-	).Scale(motif_scale, motif_scale, motif_scale)
+	).Scale(motif_scale, motif_scale, 1)
 
 	id_counter := 1
 	for _, ind_hex := range basis_motifs_loc {

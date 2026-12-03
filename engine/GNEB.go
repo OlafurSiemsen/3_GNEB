@@ -390,7 +390,7 @@ func GNEBForceTransformation(B_eff *data.Slice, kappa []float32, mag_variadic ..
 		if ClimbingImage == true && ind_img == *mag.climbing_image_index {
 			continue
 		}
-		cuda.Global_Orthogonalize(B_eff.SubSlice(ind_img), B_eff.SubSlice(ind_img), tangent_slice.SubSlice(ind_img))
+		cuda.FlattenOrthogonalize(B_eff.SubSlice(ind_img), B_eff.SubSlice(ind_img), tangent_slice.SubSlice(ind_img))
 	}
 	// LogSlice(M.tangent_buffer_, "τ", NSteps)
 	// LogSlice(energy_gradient, "(B_eff⟂m)⟂τ", NSteps)

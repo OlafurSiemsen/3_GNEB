@@ -7,27 +7,16 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"runtime"
-	"runtime/pprof"
 	"time"
 
 	. "github.com/mumax/3/engine"
 )
 
+// This file is to demonstrate one way of working with the GNEB features of MuMax3.
+// Specifically, this is a companion file to the triforce_assay.go file where minima are generated,
+// with a subset of those moved to the triforce_minima directory. The following iterates through a list
+// of minima, interpolating and finding a minimum energy path between each pair.
 func main() {
-	// Create a file to store the CPU profile
-	cpuFile, err := os.Create("cpu.pprof")
-	if err != nil {
-		panic(err)
-	}
-	defer cpuFile.Close()
-
-	// Start CPU profiling
-	runtime.SetBlockProfileRate(1)
-	if err := pprof.StartCPUProfile(cpuFile); err != nil {
-		panic(err)
-	}
-	defer pprof.StopCPUProfile()
 
 	// Physics
 	Msat.Set(2 * 700e3) // Saturation magnetization, A/m
@@ -47,9 +36,6 @@ func main() {
 	SetOutputFormat(OVF2_TEXT)
 	SnapshotFormat = "png"
 	defer InitAndClose()()
-
-	// sample_dim := [3]float64{604.0e-9, 512.0e-9, 5.0e-9} // m
-	// resolution := [3]float64{4e-9, 4e-9, 5.0e-9}         // m per cell
 
 	NPointsEnergyCHIP = 100
 
@@ -99,8 +85,8 @@ func main() {
 	a2 := [2]float64{hex_lattice_length * math.Cos(math.Pi/3), hex_lattice_length * math.Sin(math.Pi/3)}
 
 	sample_origin = [2]float64{
-		sample_origin[0] + hex_lattice_offset[0], //math.Mod(hex_lattice_offset[0], a1[0]),
-		sample_origin[1] + hex_lattice_offset[1], //math.Mod(hex_lattice_offset[1], a2[1]),
+		sample_origin[0] + hex_lattice_offset[0],
+		sample_origin[1] + hex_lattice_offset[1],
 	}
 
 	basis_motifs_loc := [][2]int{
@@ -113,6 +99,7 @@ func main() {
 		{0, 1},
 	}
 
+	// Generate geometry
 	var motif Shape
 	var hex_triangles_geometry Shape
 	var shape_slice []Shape
@@ -123,7 +110,7 @@ func main() {
 		-0.5*hex_lattice_length, -(1.0/3.0)*t_triangle_height,
 		0.5*hex_lattice_length, -(1.0/3.0)*t_triangle_height,
 		0, (2.0/3.0)*t_triangle_height,
-	).Scale(motif_scale, motif_scale, motif_scale)
+	).Scale(motif_scale, motif_scale, 1)
 
 	id_counter := 1
 	for _, ind_hex := range basis_motifs_loc {
@@ -189,67 +176,69 @@ func main() {
 	}
 
 	SetGeom(hex_triangles_geometry)
-	SnapshotAs(&M, "geometry.png", 0)
-	SaveAs(&Universe_regions, "regions.ovf")
-	SaveAs(&Universe_geometry, "geometry.ovf")
+	// SnapshotAs(&M, "geometry.png", 0)
+	// SaveAs(&Universe_regions, "regions.ovf")
+	// SaveAs(&Universe_geometry, "geometry.ovf")
 
 	MinimizePath = true
 	FixEndImages = true
-	{ // GNEB
-		state_list := []string{
-			"/home/olafur/go/src/github.com/mumax/3_GNEB/examples/triforce_minima/CCWvortex_minus.ovf",
-			"/home/olafur/go/src/github.com/mumax/3_GNEB/examples/triforce_minima/9_scale0.8_minimized_6.3709e-18",
-		}
-		interpolation_modes := []string{
-			"direct",
-			// "random_midpoint",
-		}
-		start := time.Now()
-		{
-			for ind_state_initial, path_state_initial := range state_list {
-				for ind_state_final, path_state_final := range state_list {
-					for _, interpolation_mode := range interpolation_modes {
-						if ind_state_initial >= ind_state_final { // GNEB commutes
-							continue
-						}
-						ClimbingImage = false
-						_, _ = path_state_final, path_state_initial
-						M.LoadFile(path_state_initial, 0)
-						M.LoadFile(path_state_final, n_images-1)
 
-						if interpolation_mode == "direct" {
-							InterpolateMagnetization(M, false, 0, n_images-1)
-						}
-						if interpolation_mode == "random_midpoint" {
-							M.SetInShape(nil, RandomMagSeed(rand.Int()), middle_image_index)
-							InterpolateMagnetization(M, false, 0, middle_image_index)
-							InterpolateMagnetization(M, false, middle_image_index, n_images-1)
-						}
-
-						M.AddRandomNoise(nil, 0.1, middle_index_slice...)
-
-						// Short run to make sure the climbing image splits the path equalishly
-						MaxIterVPO = 10000
-						GNEB_kappa = []float32{1.0}
-						ClimbingImage = false
-						FixEndImages = true
-						VPOMinimize()
-
-						// Full GNEB run with climbing image
-						MaxIterVPO = 200000
-						GNEB_kappa = []float32{1.0}
-						ClimbingImage = true
-						FixEndImages = true
-						VPOMinimize()
-
+	// GNEB
+	working_directory, _ := os.Getwd()
+	state_list := []string{
+		working_directory + "/triforce_minima/CCWvortex_minus.ovf",
+		working_directory + "/triforce_minima/9_scale0.8_minimized_6.3709e-18",
+	}
+	interpolation_modes := []string{
+		"direct",
+		// "random_midpoint",
+	}
+	start := time.Now()
+	{
+		for ind_state_initial, path_state_initial := range state_list {
+			for ind_state_final, path_state_final := range state_list {
+				for _, interpolation_mode := range interpolation_modes {
+					if ind_state_initial >= ind_state_final { // GNEB commutes
+						continue
 					}
+					ClimbingImage = false
+					_, _ = path_state_final, path_state_initial
+					M.LoadFile(path_state_initial, 0)
+					M.LoadFile(path_state_final, n_images-1)
+
+					if interpolation_mode == "direct" {
+						InterpolateMagnetization(M, false, 0, n_images-1)
+					}
+					if interpolation_mode == "random_midpoint" {
+						M.SetInShape(nil, RandomMagSeed(rand.Int()), middle_image_index)
+						InterpolateMagnetization(M, false, 0, middle_image_index)
+						InterpolateMagnetization(M, false, middle_image_index, n_images-1)
+					}
+
+					M.AddRandomNoise(nil, 0.1, middle_index_slice...)
+
+					// Short run to make sure the climbing image splits the path equalishly
+					MaxIterVPO = 10000
+					GNEB_kappa = []float32{1.0}
+					ClimbingImage = false
+					FixEndImages = true
+					VPOMinimize()
+
+					// Full GNEB run with climbing image
+					MaxIterVPO = 200000
+					GNEB_kappa = []float32{1.0}
+					ClimbingImage = true
+					FixEndImages = true
+					VPOMinimize()
+
 				}
 			}
 		}
-		LogSystem()
-		elapsed := time.Since(start)
-		LogOut("Elapsed compute time, number of steps: ", elapsed, NSteps)
 	}
+	LogSystem()
+	elapsed := time.Since(start)
+	LogOut("Elapsed compute time, number of steps: ", elapsed, NSteps)
+
 }
 
 // 2D triangle with given vertices.
